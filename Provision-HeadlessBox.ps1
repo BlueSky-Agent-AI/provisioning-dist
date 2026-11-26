@@ -850,6 +850,12 @@ if ($SkipToolchain) {
 
     function Install-WingetPkg {
         param([string]$Id, [string]$Label)
+        # winget is a per-user App Installer alias: it can be missing for an account
+        # that has never logged on, or in a stripped session. Skip, do not abort.
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Write-Warning "winget not available for $env:USERNAME - $Label not installed."
+            return $false
+        }
         if (winget list --id $Id --exact --accept-source-agreements 2>$null | Select-String -SimpleMatch $Id) {
             Write-Skip "$Label already installed"; return $true
         }
