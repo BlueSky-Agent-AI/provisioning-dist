@@ -125,13 +125,31 @@ function ConvertFrom-Secure {
     [Runtime.InteropServices.Marshal]::PtrToStringAuto(
         [Runtime.InteropServices.Marshal]::SecureStringToBSTR($S))
 }
+# Account names: `name` or `COMPUTER\name` = local, `DOMAIN\name` = domain account.
+# `user@domain` is rejected: Autologon and Task Scheduler want the DOMAIN\name form.
+function Get-AccountParts {
+    param([string]$Account)
+    if ($Account -like '*@*') { throw "Use DOMAIN\name, not '$Account' (UPN form is not supported)." }
+    if ($Account -match '^([^\\]+)\\(.+)$') {
+        $dom = $Matches[1]; $nm = $Matches[2]
+        $isDomain = ($dom -ne $env:COMPUTERNAME -and $dom -ne '.')
+        [pscustomobject]@{ Domain = $(if ($dom -eq '.') { $env:COMPUTERNAME } else { $dom }); Name = $nm; IsDomain = $isDomain }
+    } else {
+        [pscustomobject]@{ Domain = $env:COMPUTERNAME; Name = $Account; IsDomain = $false }
+    }
+}
 # $true / $false, or $null if validation is not possible on this host.
 function Test-LocalCredential {
     param([string]$User, [SecureString]$Password)
     try {
         Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-        $ctx = New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine', $env:COMPUTERNAME)
-        $ctx.ValidateCredentials($User, (ConvertFrom-Secure $Password))
+        $acct = Get-AccountParts $User
+        $ctx = if ($acct.IsDomain) {
+            New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Domain', $acct.Domain)
+        } else {
+            New-Object System.DirectoryServices.AccountManagement.PrincipalContext('Machine', $env:COMPUTERNAME)
+        }
+        $ctx.ValidateCredentials($acct.Name, (ConvertFrom-Secure $Password))
     } catch { $null }
 }
 
@@ -163,8 +181,12 @@ if ($script:Interactive) {
         (Get-LocalUser -Name $me -ErrorAction SilentlyContinue)) { $adminDefault = $me }
     $AdminUser = Read-Default 'Admin account that SSHes in and runs the agents' $adminDefault
 
-    if (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue) {
-        Write-Host "  account '$AdminUser' exists - its password is needed for auto-logon." -ForegroundColor DarkGray
+    $acctParts = Get-AccountParts $AdminUser
+    if ($acctParts.IsDomain) {
+        Write-Host "  '$AdminUser' is a DOMAIN account - it is used as is, never created or changed." -ForegroundColor DarkGray
+    }
+    if ($acctParts.IsDomain -or (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue)) {
+        Write-Host "  account '$AdminUser' exists - its password is needed for auto-logon and the scheduled task." -ForegroundColor DarkGray
         while (-not $AdminPassword) {
             $pw = Read-Host "Password for $AdminUser (blank = skip auto-logon)" -AsSecureString
             if ($pw.Length -eq 0) { Write-Warning 'No password: auto-logon will be skipped.'; break }
@@ -233,7 +255,7 @@ if ($script:Interactive) {
     Write-Host "`nAbout to provision:" -ForegroundColor Cyan
     Write-Host ("  hostname     {0}`n  admin        {1} ({2})`n  auto-logon   {3}`n  ssh keys     {4}`n  tailscale    {5}`n  toolchain    {6}`n  action1      {7}`n  bluesky      {8}" -f
         $NodeHostname, $AdminUser,
-        $(if (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue) { 'existing' } else { 'new' }),
+        $(if ((Get-AccountParts $AdminUser).IsDomain) { 'domain' } elseif (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue) { 'existing' } else { 'new' }),
         $(if ($SkipAutoLogon) { 'skipped' } else { 'on' }),
         $(if ($SkipSsh) { 'skipped (no SSH)' } else { @($SshPublicKeys).Count }),
         $(if ($SkipTailscale) { 'skipped' } elseif ($tsUp) { 'already up' } elseif ($TailscaleAuthKey) { 'will enrol' } else { 'NO KEY' }),
@@ -250,6 +272,8 @@ if (-not $SkipSsh -and -not $SshPublicKeys) {
 # after the param block and may itself set $AdminUser.
 if (-not $AutoLogonUser) { $AutoLogonUser = $AdminUser }
 $script:SingleAccount = ($AutoLogonUser -eq $AdminUser)
+$script:Admin     = Get-AccountParts $AdminUser          # .Domain .Name .IsDomain
+$script:AutoLogon = Get-AccountParts $AutoLogonUser
 
 function Assert-Elevated {
     $p = New-Object Security.Principal.WindowsPrincipal(
@@ -568,7 +592,7 @@ function New-ServiceAccount {
 # end for the password manager; bsagent's is consumed by the auto-logon LSA
 # secret and then discarded - nobody ever types it, and an admin can reset it.
 $script:ShowAdminPassword = $null
-if (-not $AdminPassword -and -not (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue)) {
+if (-not $AdminPassword -and -not $script:Admin.IsDomain -and -not (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue)) {
     $script:ShowAdminPassword = New-StrongPassword
     $AdminPassword = ConvertTo-SecureString $script:ShowAdminPassword -AsPlainText -Force
     # Shown here as well as in the DONE banner: step 9 restarts sshd, which can
@@ -597,8 +621,17 @@ if (-not $SkipAutoLogon) {
     }
 }
 
-New-ServiceAccount -Name $AdminUser -Password $AdminPassword -Group $adminGroup `
-                   -Desc 'Bluesky remote admin (SSH)'
+if ($script:Admin.IsDomain) {
+    # Never create or modify a directory account; just confirm it can administer this PC.
+    $want  = "$($script:Admin.Domain)\$($script:Admin.Name)"
+    $isAdm = Get-LocalGroupMember -Group $adminGroup -ErrorAction SilentlyContinue |
+             Where-Object { $_.Name -ieq $want }
+    if ($isAdm) { Write-Skip "$AdminUser is a domain account and a local administrator" }
+    else { Write-Warning "$AdminUser is a domain account but not in the local Administrators group - several steps need admin rights." }
+} else {
+    New-ServiceAccount -Name $AdminUser -Password $AdminPassword -Group $adminGroup `
+                       -Desc 'Bluesky remote admin (SSH)'
+}
 
 # Guest was found enabled on the prototype - not the Windows default, and not
 # something that belongs on a box in someone else's office. Matched by RID,
@@ -628,7 +661,7 @@ if ($script:SingleAccount) {
 $builtinRids = @('-500', '-501', '-503', '-504')   # Administrator, Guest, DefaultAccount, WDAG
 $extraAdmins = Get-LocalGroupMember -Group $adminGroup |
     Where-Object { $_.ObjectClass -eq 'User' } |
-    Where-Object { ($_.Name -split '\\')[-1] -ne $AdminUser } |
+    Where-Object { ($_.Name -split '\\')[-1] -ne $script:Admin.Name } |
     Where-Object { $sid = $_.SID.Value; -not ($builtinRids | Where-Object { $sid.EndsWith($_) }) }
 
 foreach ($a in $extraAdmins) {
@@ -716,7 +749,7 @@ if ($alreadyUp -and -not $TailscaleAuthKey) {
               "--advertise-tags=$TailscaleTag --hostname=$NodeHostname"
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name -replace '.*\\'
 
-    if ($me -eq $AdminUser) {
+    if ($me -eq $script:Admin.Name) {
         $out = & $ts up --unattended --authkey=$TailscaleAuthKey `
                         --advertise-tags=$TailscaleTag --hostname=$NodeHostname 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) {
@@ -837,7 +870,7 @@ if ($SkipAutoLogon -or -not $AutoLogonUser) {
     }
     $plain = [Runtime.InteropServices.Marshal]::PtrToStringAuto(
         [Runtime.InteropServices.Marshal]::SecureStringToBSTR($AutoLogonPassword))
-    & $al /accepteula $AutoLogonUser $env:COMPUTERNAME $plain | Out-Null
+    & $al /accepteula $script:AutoLogon.Name $script:AutoLogon.Domain $plain | Out-Null
     $plain = $null
     Write-Ok "auto-logon as $AutoLogonUser (LSA secret)"
 }
