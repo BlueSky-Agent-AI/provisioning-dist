@@ -29,8 +29,12 @@ param(
     # Do not install/enrol Tailscale. (Its ACL only opens port 22, so it is of
     # little use without SSH.)
     [switch] $SkipTailscale,
-    # Do not install the BlueSky Agent desktop app (the local-harness daemon).
+    # Do not install the BlueSky local-harness daemon (CLI, as a scheduled task).
     [switch] $SkipBlueSky,
+    # Non-expiring API key from the web app (API keys page). Saved with
+    # `bluesky login --token`. Without it the daemon is installed but stays in
+    # no_auth until someone runs `bluesky login`.
+    [string] $BlueSkyApiKey,
     # Do not install the Action1 agent (already enrolled, or recovery is handled
     # another way). Without this, a box that has neither the service nor an
     # MSI/URL only gets a warning.
@@ -216,21 +220,25 @@ if ($script:Interactive) {
         }
     }
     if (-not $SkipBlueSky.IsPresent -and
-        -not (Read-YesNo 'Install the BlueSky Agent desktop app (local harness daemon)? Login stays manual.')) {
+        -not (Read-YesNo 'Install the BlueSky local-harness daemon (CLI + scheduled task)?')) {
         $SkipBlueSky = [switch]$true
+    }
+    if (-not $SkipBlueSky -and -not $BlueSkyApiKey) {
+        $bk = Read-Host 'BlueSky API key (non-expiring, web app -> API keys; blank = log in later)' -AsSecureString
+        if ($bk.Length) { $BlueSkyApiKey = ConvertFrom-Secure $bk }
     }
 
     # Confirm
     $a1 = if ($SkipAction1) { 'skipped' } elseif (Get-Service A1Agent -ErrorAction SilentlyContinue) { 'already installed' } else { 'will install' }
     Write-Host "`nAbout to provision:" -ForegroundColor Cyan
-    Write-Host ("  hostname     {0}`n  admin        {1} ({2})`n  auto-logon   {3}`n  ssh keys     {4}`n  tailscale    {5}`n  toolchain    {6}`n  action1      {7}`n  bluesky app  {8}" -f
+    Write-Host ("  hostname     {0}`n  admin        {1} ({2})`n  auto-logon   {3}`n  ssh keys     {4}`n  tailscale    {5}`n  toolchain    {6}`n  action1      {7}`n  bluesky      {8}" -f
         $NodeHostname, $AdminUser,
         $(if (Get-LocalUser -Name $AdminUser -ErrorAction SilentlyContinue) { 'existing' } else { 'new' }),
         $(if ($SkipAutoLogon) { 'skipped' } else { 'on' }),
         $(if ($SkipSsh) { 'skipped (no SSH)' } else { @($SshPublicKeys).Count }),
         $(if ($SkipTailscale) { 'skipped' } elseif ($tsUp) { 'already up' } elseif ($TailscaleAuthKey) { 'will enrol' } else { 'NO KEY' }),
         $(if ($SkipToolchain) { 'skipped' } else { 'yes' }), $a1,
-        $(if ($SkipBlueSky) { 'skipped' } else { 'install (login is manual)' }))
+        $(if ($SkipBlueSky) { 'skipped' } elseif ($BlueSkyApiKey) { 'daemon + login' } else { 'daemon (login later)' }))
     if (-not (Read-YesNo 'Proceed?')) { throw 'Aborted by user.' }
 }
 
@@ -1024,52 +1032,111 @@ if ($SkipToolchain) {
     }
 }
 
-# ------------------------------------------------- 12. BlueSky Agent desktop app
-Write-Step '12. BlueSky Agent desktop app'
-# Windows needs the DESKTOP APP: the CLI daemon has no install-service there.
-# Silent install only - logging in and pressing "Attiva su questo computer"
-# (Server page) are GUI steps and stay manual.
+# ---------------------------------------------------- 12. BlueSky daemon (CLI)
+Write-Step '12. BlueSky local-harness daemon'
+# The standalone CLI daemon is supported on Windows (daemon/README.md in the
+# front repo): bluesky-daemon.cjs run by node, kept alive by a Task Scheduler
+# task `BlueSkyDaemon` that runs at boot as the user. `bluesky service install`
+# would do the same but asks for the password at a hidden prompt, so this step
+# registers the identical task itself with the password it already has.
 if ($SkipBlueSky) {
     Write-Skip 'skipped (-SkipBlueSky)'
 } else {
-    $uninstKeys = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-                  'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
-    $bsApp = Get-ItemProperty $uninstKeys -ErrorAction SilentlyContinue |
-             Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like 'BlueSky*' } |
-             Select-Object -First 1
-    if ($bsApp) {
-        Write-Skip "already installed: $($bsApp.DisplayName)"
-    } else {
-        $relBase = 'https://github.com/BlueSky-Agent-AI/blueskyagent-releases/releases/latest/download'
-        $arch    = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }
-        $ProgressPreference = 'SilentlyContinue'
-        $yml = (Invoke-WebRequest -Uri "$relBase/latest.yml" -UseBasicParsing).Content
-        # served as application/octet-stream, so .Content can be a byte[]
-        if ($yml -is [byte[]]) { $yml = [Text.Encoding]::UTF8.GetString($yml) }
-        $m = [regex]::Match($yml, "url:\s*(BlueSkyAgent-\S+-$arch-Setup\.exe)\s+sha512:\s*(\S+)")
-        if (-not $m.Success) {
-            Write-Warning "No $arch installer listed in latest.yml - install the app by hand."
-        } else {
-            $exeName = $m.Groups[1].Value
-            $wantHex = [BitConverter]::ToString([Convert]::FromBase64String($m.Groups[2].Value)).Replace('-', '')
-            $exe = Join-Path $env:TEMP $exeName
-            Invoke-WebRequest -Uri "$relBase/$exeName" -OutFile $exe -UseBasicParsing
-            if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $wantHex) {
-                Remove-Item $exe -Force
-                throw "BlueSky installer checksum mismatch ($exeName) - not installed."
-            }
-            $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
-            Remove-Item $exe -Force -ErrorAction SilentlyContinue
-            if ($p.ExitCode -ne 0) { throw "BlueSky installer failed: $($p.ExitCode)" }
-            Write-Ok "installed $exeName (checksum verified)"
-        }
+    $node = Join-Path $env:ProgramFiles 'nodejs\node.exe'
+    if (-not (Test-Path $node)) {
+        $nc = Get-Command node.exe -ErrorAction SilentlyContinue
+        $node = if ($nc) { $nc.Source } else { $null }
     }
-    # The CLI daemon and the app share port 19514 (and another agent daemon, e.g.
-    # multica, may already hold it).
-    if (Get-NetTCPConnection -LocalPort 19514 -State Listen -ErrorAction SilentlyContinue) {
-        Write-Warning ("Port 19514 is already in use (another daemon?). If the BlueSky app's daemon " +
-                       "will not start, set BLUESKY_DAEMON_PORT (e.g. 19515) and check " +
-                       "'Invoke-WebRequest http://127.0.0.1:19514/health'.")
+    if (-not $node) {
+        Write-Warning 'Node.js not found (toolchain skipped?). The BlueSky daemon needs Node >= 20 - skipping.'
+    } else {
+        $bsDir = Join-Path $env:USERPROFILE 'bluesky'
+        $bsJs  = Join-Path $bsDir 'bluesky-daemon.cjs'
+        New-Item -ItemType Directory -Path $bsDir -Force | Out-Null
+
+        # --- download + verify ----------------------------------------------
+        if (Test-Path $bsJs) {
+            Write-Skip 'bluesky-daemon.cjs already present (the daemon updates itself)'
+        } else {
+            $rel = 'https://github.com/BlueSky-Agent-AI/blueskyagent-releases/releases/latest/download'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri "$rel/bluesky-daemon.cjs" -OutFile "$bsJs.part" -UseBasicParsing
+            Invoke-WebRequest -Uri "$rel/bluesky-daemon.cjs.sha256" -OutFile "$bsJs.sha256" -UseBasicParsing
+            $want = ((Get-Content "$bsJs.sha256" -Raw).Trim() -split '\s+')[0]
+            Remove-Item "$bsJs.sha256" -Force
+            if ((Get-FileHash "$bsJs.part" -Algorithm SHA256).Hash -ne $want) {
+                Remove-Item "$bsJs.part" -Force
+                throw 'bluesky-daemon.cjs checksum mismatch - not installed.'
+            }
+            Move-Item "$bsJs.part" $bsJs -Force
+            Write-Ok 'bluesky-daemon.cjs downloaded (checksum verified)'
+        }
+
+        # `bluesky` on PATH in every session: a .cmd shim in the same folder.
+        Set-Content -Path (Join-Path $bsDir 'bluesky.cmd') -Encoding ASCII `
+            -Value ('@echo off', ('"{0}" "%~dp0bluesky-daemon.cjs" %*' -f $node))
+        $sysPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        if ($sysPath -notlike "*$bsDir*") {
+            [Environment]::SetEnvironmentVariable('Path', "$sysPath;$bsDir", 'Machine')
+            Write-Ok "added $bsDir to system PATH (command: bluesky)"
+        }
+
+        # --- login + what to expose -----------------------------------------
+        if ($BlueSkyApiKey) {
+            & $node $bsJs login --token $BlueSkyApiKey 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "bluesky login --token failed (exit $LASTEXITCODE) - check the key." }
+            else { Write-Ok 'logged in with the API key' }
+        } else {
+            Write-Warning 'No -BlueSkyApiKey: the daemon will wait in no_auth until you run: bluesky login'
+        }
+        & $node $bsJs harness expose --all 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) { Write-Ok 'harness expose --all' }
+        else { Write-Warning "bluesky harness expose --all failed (exit $LASTEXITCODE)" }
+
+        # --- the BlueSkyDaemon task (mirrors windowsTaskXml in daemon/cli/service.ts)
+        if (-not $AdminPassword) {
+            Write-Warning ("No password for $AdminUser, so the BlueSkyDaemon task was not registered. " +
+                           "From an Administrator PowerShell run: bluesky service install")
+        } else {
+            $esc = { param($v) [Security.SecurityElement]::Escape($v) }
+            $xml = @(
+                '<?xml version="1.0"?>'
+                '<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+                '  <RegistrationInfo><Description>BlueSky local-harness daemon</Description></RegistrationInfo>'
+                '  <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>'
+                '  <Principals><Principal id="Author"><LogonType>Password</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>'
+                '  <Settings>'
+                '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>'
+                '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
+                '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
+                '    <AllowHardTerminate>true</AllowHardTerminate>'
+                '    <StartWhenAvailable>true</StartWhenAvailable>'
+                '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>'
+                '    <AllowStartOnDemand>true</AllowStartOnDemand>'
+                '    <Enabled>true</Enabled>'
+                '    <Hidden>true</Hidden>'
+                '    <RunOnlyIfIdle>false</RunOnlyIfIdle>'
+                '    <WakeToRun>false</WakeToRun>'
+                '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>'
+                '    <Priority>7</Priority>'
+                '    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>'
+                '  </Settings>'
+                '  <Actions Context="Author"><Exec>'
+                ('    <Command>{0}</Command>' -f (& $esc $node))
+                ('    <Arguments>"{0}" start</Arguments>' -f (& $esc $bsJs))
+                ('    <WorkingDirectory>{0}</WorkingDirectory>' -f (& $esc $bsDir))
+                '  </Exec></Actions>'
+                '</Task>'
+            ) -join "`n"
+            $null = [xml]$xml   # well-formed or throw here, before touching Task Scheduler
+            Register-ScheduledTask -TaskName 'BlueSkyDaemon' -Xml $xml -User $AdminUser `
+                -Password (ConvertFrom-Secure $AdminPassword) -Force | Out-Null
+            Start-ScheduledTask -TaskName 'BlueSkyDaemon'
+            Write-Ok "BlueSkyDaemon task registered (runs at boot as $AdminUser) and started"
+            Start-Sleep -Seconds 15
+            (& $node $bsJs status 2>&1 | Out-String).Trim() -split "`n" |
+                ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+        }
     }
 }
 
@@ -1086,9 +1153,8 @@ if ($script:ShowAdminPassword) {
 }
 
 if (-not $SkipBlueSky) {
-    Write-Host "`
-BlueSky Agent app: open it as $AdminUser (Action1 remote desktop), log in," -ForegroundColor Yellow
-    Write-Host "then Server -> 'Attiva su questo computer' -> 'Registra questo computer'." -ForegroundColor Yellow
+    Write-Host "`nBlueSky daemon: run 'bluesky status' / 'bluesky doctor' in a new shell. In the web app," -ForegroundColor Yellow
+    Write-Host "make the computer and its harnesses public to use them with company agents.`n" -ForegroundColor Yellow
 }
 
 if (-not $SkipSsh) { Write-Host @"
