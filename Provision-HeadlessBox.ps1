@@ -86,6 +86,20 @@ $SID_SYSTEM = [System.Security.Principal.SecurityIdentifier]'S-1-5-18'
 $SID_ADMINS = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'
 $SID_USERS  = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-545'
 
+# Run a native command and return @{ Code; Out }. Under $ErrorActionPreference='Stop',
+# Windows PowerShell 5.1 turns ANY stderr line of a native command into a terminating
+# error when it is redirected with 2>&1 - e.g. npm's harmless `npm warn ...` lines killed
+# the whole run. Run it under 'Continue' and judge success by the exit code instead.
+function Invoke-Native {
+    param([Parameter(Mandatory)][scriptblock]$Command)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Command 2>&1 | ForEach-Object { "$_" } | Out-String
+        [pscustomobject]@{ Code = $LASTEXITCODE; Out = $out }
+    } finally { $ErrorActionPreference = $prev }
+}
+
 function Write-Step { param([string]$m) Write-Host "`n=== $m ===" -ForegroundColor Cyan }
 function Write-Ok   { param([string]$m) Write-Host "  [ok] $m" -ForegroundColor Green }
 function Write-Skip { param([string]$m) Write-Host "  [--] $m" -ForegroundColor DarkGray }
@@ -217,7 +231,7 @@ if ($script:Interactive) {
 
     # Tailscale: only ask when the box is not already on the tailnet.
     $tsExe = 'C:\Program Files\Tailscale\tailscale.exe'
-    $tsUp  = (Test-Path $tsExe) -and ((& $tsExe ip -4 2>&1 | Out-String) -match '(?m)^100\.')
+    $tsUp  = (Test-Path $tsExe) -and ((Invoke-Native { & $tsExe ip -4 }).Out -match '(?m)^100\.')
     if (-not $SkipTailscale -and -not $TailscaleAuthKey -and -not $tsUp) {
         $sk = Read-Host 'Tailscale auth key (tskey-auth-...)' -AsSecureString
         if ($sk.Length) { $TailscaleAuthKey = ConvertFrom-Secure $sk }
@@ -711,13 +725,13 @@ $alreadyUp = $false
 $tsDiag    = ''
 
 try {
-    $ip = (& $ts ip -4 2>&1 | Out-String).Trim()
+    $ip = (Invoke-Native { & $ts ip -4 }).Out.Trim()
     if ($ip -match '(?m)^100\.') { $alreadyUp = $true } else { $tsDiag = $ip }
 } catch { $tsDiag = $_.Exception.Message }
 
 if (-not $alreadyUp) {
     try {
-        $st = (& $ts status --json 2>&1 | Out-String) | ConvertFrom-Json
+        $st = (Invoke-Native { & $ts status --json }).Out | ConvertFrom-Json
         $alreadyUp = ($st.BackendState -eq 'Running')
         if (-not $alreadyUp) { $tsDiag = "BackendState=$($st.BackendState)" }
     } catch { $tsDiag = ("$tsDiag | $($_.Exception.Message)").Trim(' |') }
@@ -750,9 +764,10 @@ if ($alreadyUp -and -not $TailscaleAuthKey) {
     $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name -replace '.*\\'
 
     if ($me -eq $script:Admin.Name) {
-        $out = & $ts up --unattended --authkey=$TailscaleAuthKey `
-                        --advertise-tags=$TailscaleTag --hostname=$NodeHostname 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0) {
+        $tsUpRun = Invoke-Native { & $ts up --unattended --authkey=$TailscaleAuthKey `
+                        --advertise-tags=$TailscaleTag --hostname=$NodeHostname }
+        $out = $tsUpRun.Out
+        if ($tsUpRun.Code -ne 0) {
             if ($out -match 'server mode \("([^"]+)"\)') {
                 # `up` does not transfer server mode, it is refused outright.
                 throw ("Tailscale server mode is owned by '$($Matches[1])', not $AdminUser, " +
@@ -762,14 +777,14 @@ if ($alreadyUp -and -not $TailscaleAuthKey) {
                        "Start-Service Tailscale; then re-run this script as $AdminUser. " +
                        "Do it over the LAN, not over Tailscale - the tunnel drops.")
             }
-            throw "tailscale up failed ($LASTEXITCODE): $out"
+            throw "tailscale up failed ($($tsUpRun.Code)): $out"
         }
         Write-Ok "up as $NodeHostname ($TailscaleTag), server mode owned by $AdminUser"
     } elseif ($AdminPassword) {
         $rc = Invoke-AsUser -User $AdminUser -Password $AdminPassword `
                             -Command "& '$ts' $tsArgs" -RunLevel Highest
         Start-Sleep -Seconds 5
-        $ip = (& $ts ip -4 2>&1 | Out-String).Trim()
+        $ip = (Invoke-Native { & $ts ip -4 }).Out.Trim()
         if ($ip -match '(?m)^100\.' -or $rc -eq 0) {
             Write-Ok "up as $NodeHostname ($TailscaleTag), server mode owned by $AdminUser"
         } else {
@@ -965,7 +980,7 @@ if ($SkipToolchain) {
     if (-not $virtOk) {
         Write-Warning 'Virtualization not active (reboot pending?) - Docker will not start until it is.'
     }
-    wsl --install --no-distribution 2>&1 | Out-Null
+    $null = Invoke-Native { wsl --install --no-distribution }
     Install-WingetPkg -Id 'Docker.DockerDesktop' -Label 'Docker Desktop' | Out-Null
 
     # Lets a non-admin talk to the daemon. NB: this is effectively host admin -
@@ -1064,9 +1079,9 @@ if ($SkipToolchain) {
             @{ Id = 'opencode-ai';    Label = 'opencode' },
             @{ Id = '@openai/codex';  Label = 'codex'    }
         )) {
-            & $npm install -g $pkg.Id 2>&1 | Out-Null
-            if ($LASTEXITCODE -eq 0) { Write-Ok "$($pkg.Label) installed" }
-            else { Write-Warning "$($pkg.Label) install failed (exit $LASTEXITCODE)" }
+            $r = Invoke-Native { & $npm install -g $pkg.Id }
+            if ($r.Code -eq 0) { Write-Ok "$($pkg.Label) installed" }
+            else { Write-Warning "$($pkg.Label) install failed (exit $($r.Code)): $(($r.Out -split "`n" | Select-Object -Last 3) -join ' | ')" }
         }
     }
 }
@@ -1122,15 +1137,15 @@ if ($SkipBlueSky) {
 
         # --- login + what to expose -----------------------------------------
         if ($BlueSkyApiKey) {
-            & $node $bsJs login --token $BlueSkyApiKey 2>&1 | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Warning "bluesky login --token failed (exit $LASTEXITCODE) - check the key." }
+            $r = Invoke-Native { & $node $bsJs login --token $BlueSkyApiKey }
+            if ($r.Code -ne 0) { Write-Warning "bluesky login --token failed (exit $($r.Code)): $($r.Out.Trim()) - check the key." }
             else { Write-Ok 'logged in with the API key' }
         } else {
             Write-Warning 'No -BlueSkyApiKey: the daemon will wait in no_auth until you run: bluesky login'
         }
-        & $node $bsJs harness expose --all 2>&1 | Out-Null
-        if ($LASTEXITCODE -eq 0) { Write-Ok 'harness expose --all' }
-        else { Write-Warning "bluesky harness expose --all failed (exit $LASTEXITCODE)" }
+        $r = Invoke-Native { & $node $bsJs harness expose --all }
+        if ($r.Code -eq 0) { Write-Ok 'harness expose --all' }
+        else { Write-Warning "bluesky harness expose --all failed (exit $($r.Code)): $($r.Out.Trim())" }
 
         # --- the BlueSkyDaemon task (mirrors windowsTaskXml in daemon/cli/service.ts)
         if (-not $AdminPassword) {
@@ -1173,7 +1188,7 @@ if ($SkipBlueSky) {
             Start-ScheduledTask -TaskName 'BlueSkyDaemon'
             Write-Ok "BlueSkyDaemon task registered (runs at boot as $AdminUser) and started"
             Start-Sleep -Seconds 15
-            (& $node $bsJs status 2>&1 | Out-String).Trim() -split "`n" |
+            (Invoke-Native { & $node $bsJs status }).Out.Trim() -split "`n" |
                 ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
         }
     }
